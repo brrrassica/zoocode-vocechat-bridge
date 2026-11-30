@@ -6,6 +6,7 @@
 # Reads configuration from environment variables:
 #   VOCECHAT_URL      - full VoceChat bot message endpoint
 #   VOCECHAT_API_KEY  - bot secret / API key
+import base64
 import os
 import sys
 import json
@@ -105,10 +106,36 @@ def origin(url):
     return (parts.scheme.lower(), normalize_host(parts.hostname), port)
 
 
+def decode_userinfo(parts):
+    # Malformed percent-encoding in userinfo (e.g. "%E0%A4%A") is accepted by
+    # urlsplit but makes unquote() fail, so decode through a controlled error
+    # path instead of crashing later with a generic codec message.
+    return (
+        urllib.parse.unquote(parts.username or "", errors="strict"),
+        urllib.parse.unquote(parts.password or "", errors="strict"),
+    )
+
+
 def make_request(url, method='POST', data=data):
+    parts = urllib.parse.urlsplit(url)
     headers = {"x-api-key": API_KEY}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if parts.username is not None or parts.password is not None:
+        try:
+            user, password = decode_userinfo(parts)
+        except UnicodeDecodeError as exc:
+            print(f"❌ VoceChat URL userinfo is malformed: {exc}", file=sys.stderr)
+            sys.exit(1)
+        # urllib/http.client do not strip userinfo from the host before
+        # connecting, so send credentials as Basic auth (matching Node's
+        # options.auth) and rebuild the request URL without the userinfo.
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+        url = urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc.rsplit("@", 1)[-1],
+             parts.path, parts.query, parts.fragment)
+        )
     return urllib.request.Request(
         url,
         data=data,
@@ -140,15 +167,28 @@ try:
             if e.code not in (301, 302, 303, 307, 308) or not location:
                 print(f"❌ VoceChat responded {e.code}: {e.reason}", file=sys.stderr)
                 sys.exit(1)
-            next_url = normalize_url(
-                urllib.parse.urlsplit(urllib.parse.urljoin(target, location))
-            )
-            # Never forward the API key to a different origin.
-            if origin(next_url) != origin(target):
-                print(
-                    f"❌ Refusing to follow VoceChat redirect to a different origin: {redact_url(next_url)}",
-                    file=sys.stderr,
+            try:
+                # Mirror Node's `new URL(location, targetUrl)` semantics: an
+                # absolute Location without a host (e.g. "http://",
+                # "https:") is invalid, but urljoin would silently return
+                # the base URL (self-redirect) or a bare scheme.
+                loc_parts = urllib.parse.urlsplit(location)
+                if loc_parts.scheme in ("http", "https") and not loc_parts.hostname:
+                    raise ValueError("Invalid URL")
+                next_url = normalize_url(
+                    urllib.parse.urlsplit(urllib.parse.urljoin(target, location))
                 )
+                if not urllib.parse.urlsplit(next_url).hostname:
+                    raise ValueError("Invalid URL")
+                # Never forward the API key to a different origin.
+                if origin(next_url) != origin(target):
+                    print(
+                        f"❌ Refusing to follow VoceChat redirect to a different origin: {redact_url(next_url)}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            except ValueError as exc:
+                print(f"❌ Failed to follow VoceChat redirect: {exc}", file=sys.stderr)
                 sys.exit(1)
             # 303 See Other (and legacy 301/302) is followed with a bodyless
             # GET; 307/308 repeat the current method and body.
