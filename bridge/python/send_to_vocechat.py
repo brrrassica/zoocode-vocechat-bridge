@@ -8,8 +8,11 @@
 #   VOCECHAT_API_KEY  - bot secret / API key
 import base64
 import os
+import socket
 import sys
 import json
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +22,27 @@ API_KEY         = os.getenv("VOCECHAT_API_KEY", "")
 REQUEST_TIMEOUT = 10
 MAX_REDIRECTS   = 5
 
+# Absolute deadline for the whole send (shared across redirect hops). The
+# per-operation timeout passed to opener.open() applies to each blocking
+# socket call, so a server that emits 200 + a trickle byte every few seconds
+# would otherwise hang the bridge forever; this fires no matter how slowly
+# data arrives.
+REQUEST_DEADLINE = time.monotonic() + REQUEST_TIMEOUT
+
+# A daemon watchdog fires once the overall deadline passes. The main thread
+# cannot interrupt a blocking resp.read() from outside (the per-operation
+# timeout only fires when a single socket gap exceeds it, so a server that
+# trickles one byte every few seconds would hang forever), so the watchdog
+# force-exits the process — the bridge fails closed with a clear message
+# rather than hanging its caller (e.g. a CI notify step) indefinitely.
+def _deadline_watchdog():
+    print("❌ VoceChat request exceeded 10s", file=sys.stderr)
+    sys.stderr.flush()
+    os._exit(1)
+
+watchdog = threading.Timer(REQUEST_TIMEOUT, _deadline_watchdog)
+watchdog.daemon = True
+watchdog.start()
 message = sys.argv[1] if len(sys.argv) > 1 else "Zoo Code requires your attention."
 
 if not API_KEY:
@@ -150,8 +174,16 @@ body = data
 
 try:
     for _ in range(MAX_REDIRECTS + 1):
+        # Belt-and-braces check of the overall deadline before every hop (the
+        # watchdog above is the enforcement mechanism); also cap the
+        # per-operation timeout so a single blocking call cannot outlive the
+        # deadline by more than one socket operation.
+        remaining = REQUEST_DEADLINE - time.monotonic()
+        if remaining <= 0:
+            print("❌ VoceChat request exceeded 10s", file=sys.stderr)
+            sys.exit(1)
         try:
-            with opener.open(make_request(target, method=method, data=body), timeout=REQUEST_TIMEOUT) as resp:
+            with opener.open(make_request(target, method=method, data=body), timeout=min(remaining, REQUEST_TIMEOUT)) as resp:
                 # Consume the body so a truncated or reset reply raises
                 # (e.g. http.client.IncompleteRead) instead of being counted
                 # as delivered.
@@ -162,6 +194,9 @@ try:
                     print(f"❌ VoceChat responded {resp.status}", file=sys.stderr)
                     sys.exit(1)
             break
+        except socket.timeout:
+            print("❌ VoceChat request exceeded 10s", file=sys.stderr)
+            sys.exit(1)
         except urllib.error.HTTPError as e:
             location = e.headers.get("Location")
             if e.code not in (301, 302, 303, 307, 308) or not location:
