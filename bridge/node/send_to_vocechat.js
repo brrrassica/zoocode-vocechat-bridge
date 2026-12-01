@@ -25,7 +25,14 @@ if (!VOCECHAT_URL) {
 }
 
 const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 10000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+// Absolute deadline for the whole send (shared across redirect hops). The
+// per-socket inactivity timeout below resets on every byte, so a server that
+// emits 200 + a trickle byte every few seconds would otherwise hang the
+// bridge forever; this fires no matter how slowly data arrives.
+const requestDeadline = Date.now() + REQUEST_TIMEOUT_MS;
 
 // A trailing dot is the same absolute DNS name, so strip it (and lowercase)
 // before any host comparison.
@@ -202,6 +209,14 @@ function sendRequest(targetUrl, method, body, redirectsRemaining) {
   req.setTimeout(10000, () => {
     req.destroy(new Error('VoceChat request timed out'));
   });
+
+  // Overall deadline: unlike the inactivity timeout above, this is absolute,
+  // so it fires even while the server keeps trickling bytes.
+  setTimeout(() => {
+    console.error('❌ VoceChat request exceeded 10s');
+    req.destroy(new Error('overall deadline exceeded'));
+    process.exit(1);
+  }, Math.max(0, requestDeadline - Date.now())).unref();
 
   if (body !== null) {
     req.write(body);
