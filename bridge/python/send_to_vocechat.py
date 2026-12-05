@@ -37,6 +37,9 @@ REQUEST_DEADLINE = time.monotonic() + REQUEST_TIMEOUT
 # rather than hanging its caller (e.g. a CI notify step) indefinitely.
 def _deadline_watchdog():
     print("❌ VoceChat request exceeded 10s", file=sys.stderr)
+    # Flush stdout too, so any already-printed (buffered) outcome survives
+    # the forced exit instead of being dropped.
+    sys.stdout.flush()
     sys.stderr.flush()
     os._exit(1)
 
@@ -47,10 +50,12 @@ message = sys.argv[1] if len(sys.argv) > 1 else "Zoo Code requires your attentio
 
 if not API_KEY:
     print("❌ VOCECHAT_API_KEY is not set.", file=sys.stderr)
+    watchdog.cancel()
     sys.exit(1)
 
 if not VOCECHAT_URL:
     print("❌ VOCECHAT_URL is not set.", file=sys.stderr)
+    watchdog.cancel()
     sys.exit(1)
 
 def normalize_host(host):
@@ -237,3 +242,8 @@ try:
 except Exception as e:
     print(f"❌ Failed to send VoceChat notification: {e}", file=sys.stderr)
     sys.exit(1)
+finally:
+    # Cancel the watchdog on every terminal path (success, controlled error,
+    # unexpected exception) so a late firing cannot override an outcome that
+    # has already been printed.
+    watchdog.cancel()
