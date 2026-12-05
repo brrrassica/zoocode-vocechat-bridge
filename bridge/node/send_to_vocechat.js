@@ -194,6 +194,13 @@ function sendRequest(targetUrl, method, body, redirectsRemaining) {
 
         let nextUrl;
         try {
+          // Mirror the Python twin's guard: an absolute Location that
+          // carries a scheme but no host (e.g. "https:") would silently
+          // resolve to the base URL itself (self-redirect) when parsed
+          // relatively, so parse it standalone and require a hostname.
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(location) && !new URL(location).hostname) {
+            throw new TypeError('Invalid URL');
+          }
           nextUrl = new URL(location, targetUrl);
         } catch (err) {
           fail(`❌ Failed to follow VoceChat redirect: ${err.message}`);
