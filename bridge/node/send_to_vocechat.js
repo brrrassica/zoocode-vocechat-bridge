@@ -34,6 +34,46 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // bridge forever; this fires no matter how slowly data arrives.
 const requestDeadline = Date.now() + REQUEST_TIMEOUT_MS;
 
+// Terminal-outcome guard shared across redirect hops: once an outcome has
+// been printed (or handed off to the next hop), late errors from an
+// abandoned hop or the deadline timer must not override it or kill the
+// new attempt.
+let settled = false;
+// The in-flight request, so the shared deadline timer can destroy it.
+let currentReq = null;
+let deadlineTimer = null;
+
+const clearDeadlineTimer = () => {
+  if (deadlineTimer) {
+    clearTimeout(deadlineTimer);
+    deadlineTimer = null;
+  }
+};
+
+const fail = (message) => {
+  if (settled) return;
+  settled = true;
+  clearDeadlineTimer();
+  console.error(message);
+  process.exit(1);
+};
+
+// Overall deadline: unlike the per-socket inactivity timeout below, this is
+// absolute, so it fires even while the server keeps trickling bytes. It is
+// created once and shared across redirect hops (staying armed over the
+// handoff), and cleared on every terminal path so a stale firing cannot flip
+// a settled outcome's exit code.
+deadlineTimer = setTimeout(() => {
+  if (settled) return;
+  settled = true;
+  console.error('❌ VoceChat request exceeded 10s');
+  if (currentReq) {
+    currentReq.destroy(new Error('overall deadline exceeded'));
+  }
+  process.exit(1);
+}, REQUEST_TIMEOUT_MS);
+deadlineTimer.unref();
+
 // A trailing dot is the same absolute DNS name, so strip it (and lowercase)
 // before any host comparison.
 function normalizeHostname(hostname) {
@@ -126,16 +166,17 @@ function sendRequest(targetUrl, method, body, redirectsRemaining) {
 
   const transport = targetUrl.protocol === 'http:' ? http : https;
 
+  // Python twin parity: bail out before opening a hop that cannot finish
+  // inside the absolute deadline, and cap the per-socket inactivity timeout
+  // by the remaining budget so a late redirect hop cannot open a fresh
+  // inactivity window that outlives the overall deadline.
+  const remainingMs = requestDeadline - Date.now();
+  if (remainingMs <= 0) {
+    fail('❌ VoceChat request exceeded 10s');
+    return;
+  }
+
   const req = transport.request(options, (res) => {
-    let settled = false;
-
-    const fail = (message) => {
-      if (settled) return;
-      settled = true;
-      console.error(message);
-      process.exit(1);
-    };
-
     res.on('data', () => {}); // drain
     res.on('end', () => {
       if (settled) return;
@@ -170,7 +211,11 @@ function sendRequest(targetUrl, method, body, redirectsRemaining) {
         const followWithGet = res.statusCode === 301 ||
           res.statusCode === 302 ||
           res.statusCode === 303;
-        settled = true;
+        // The shared deadline timer stays armed across hops (it covers the
+        // whole send). `settled` is deliberately NOT set on handoff, so the
+        // next hop's budget check and the deadline timer stay live; late
+        // errors from this abandoned hop are ignored by the
+        // `req !== currentReq` guards instead.
         sendRequest(
           nextUrl,
           followWithGet ? 'GET' : method,
@@ -180,43 +225,41 @@ function sendRequest(targetUrl, method, body, redirectsRemaining) {
         return;
       }
 
-      settled = true;
       if (res.statusCode >= 200 && res.statusCode < 300) {
+        settled = true;
+        clearDeadlineTimer();
         console.log(`✅ VoceChat responded ${res.statusCode}`);
       } else {
-        console.error(`❌ VoceChat responded ${res.statusCode}`);
-        process.exit(1);
+        fail(`❌ VoceChat responded ${res.statusCode}`);
       }
     });
     res.on('error', (err) => {
+      if (req !== currentReq) return; // abandoned redirect hop
       fail(`❌ Failed to read VoceChat response: ${err.message}`);
     });
     res.on('aborted', () => {
+      if (req !== currentReq) return; // abandoned redirect hop
       fail('❌ VoceChat response was aborted before it completed.');
     });
     res.on('close', () => {
-      if (!res.complete) {
-        fail('❌ VoceChat response closed before it completed.');
-      }
+      if (req !== currentReq || res.complete) return;
+      fail('❌ VoceChat response closed before it completed.');
     });
   });
 
   req.on('error', (err) => {
-    console.error('❌ Failed to send VoceChat notification:', err.message);
-    process.exit(1);
+    if (req !== currentReq) return; // abandoned redirect hop
+    fail(`❌ Failed to send VoceChat notification: ${err.message}`);
   });
 
-  req.setTimeout(10000, () => {
+  // Per-socket inactivity timeout, capped by the remaining overall budget
+  // so a redirect hop near the deadline cannot open a fresh window that
+  // outlives it.
+  req.setTimeout(Math.min(remainingMs, REQUEST_TIMEOUT_MS), () => {
     req.destroy(new Error('VoceChat request timed out'));
   });
 
-  // Overall deadline: unlike the inactivity timeout above, this is absolute,
-  // so it fires even while the server keeps trickling bytes.
-  setTimeout(() => {
-    console.error('❌ VoceChat request exceeded 10s');
-    req.destroy(new Error('overall deadline exceeded'));
-    process.exit(1);
-  }, Math.max(0, requestDeadline - Date.now())).unref();
+  currentReq = req;
 
   if (body !== null) {
     req.write(body);
