@@ -8,6 +8,7 @@
 #   VOCECHAT_API_KEY  - bot secret / API key
 import base64
 import os
+import re
 import socket
 import sys
 import json
@@ -136,9 +137,16 @@ def origin(url):
 
 
 def decode_userinfo(parts):
-    # Malformed percent-encoding in userinfo (e.g. "%E0%A4%A") is accepted by
-    # urlsplit but makes unquote() fail, so decode through a controlled error
-    # path instead of crashing later with a generic codec message.
+    # Malformed percent-encoding in userinfo is accepted by urlsplit, but
+    # unquote(errors="strict") only raises on invalid UTF-8 byte sequences
+    # (e.g. "%E0%A4%A"); invalid escapes like "%ZZ" or "%2" pass through
+    # untouched, silently corrupting the credentials. Validate the escapes
+    # up front so both malformed shapes fail through the controlled error
+    # path, matching Node's decodeURIComponent rejection.
+    escape_re = re.compile(r"(?:%[0-9A-Fa-f]{2}|[^%])*")
+    for component in (parts.username or "", parts.password or ""):
+        if escape_re.fullmatch(component) is None:
+            raise ValueError(f"invalid percent-encoding in {component!r}")
     return (
         urllib.parse.unquote(parts.username or "", errors="strict"),
         urllib.parse.unquote(parts.password or "", errors="strict"),
@@ -153,7 +161,7 @@ def make_request(url, method='POST', data=data):
     if parts.username is not None or parts.password is not None:
         try:
             user, password = decode_userinfo(parts)
-        except UnicodeDecodeError as exc:
+        except ValueError as exc:
             print(f"❌ VoceChat URL userinfo is malformed: {exc}", file=sys.stderr)
             sys.exit(1)
         # urllib/http.client do not strip userinfo from the host before
