@@ -77,7 +77,7 @@ deadlineTimer.unref();
 // A trailing dot is the same absolute DNS name, so strip it (and lowercase)
 // before any host comparison.
 function normalizeHostname(hostname) {
-  return hostname.toLowerCase().replace(/\.$/, '');
+  return hostname.toLowerCase().replace(/\.+$/, '');
 }
 
 function origin(parsedUrl) {
